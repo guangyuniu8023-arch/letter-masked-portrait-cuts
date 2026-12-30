@@ -378,18 +378,154 @@ def crop_oversized_frame(
     return np.asarray(Image.fromarray(sub, mode="RGB").resize((CANVAS_W, CANVAS_H), Image.Resampling.BILINEAR), dtype=np.uint8)
 
 
+def probe_video_dimensions(ffprobe_bin: str | None, path: Path) -> tuple[int, int]:
+    if not ffprobe_bin:
+        return (CANVAS_W, CANVAS_H)
+    try:
+        res = subprocess.run(
+            [
+                ffprobe_bin,
+                "-v", "error",
+                "-select_streams", "v:0",
+                "-show_entries", "stream=width,height",
+                "-of", "csv=s=x:p=0",
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            shell=False,
+            check=False,
+        )
+        txt = (res.stdout or "").strip().splitlines()
+        if txt and "x" in txt[0]:
+            w_s, h_s = txt[0].split("x", 1)
+            return (max(1, int(w_s)), max(1, int(h_s)))
+    except Exception:
+        pass
+    return (CANVAS_W, CANVAS_H)
+
+
+def compute_smart_decode_dims(src_w: int, src_h: int) -> tuple[int, int]:
+    """Preserve recognizable head/eyes/upper-body framing for vertical (9:16 / 3:4) portraits.
+
+    Landscape/4:3 sources decode full-bleed at DECODE_W x DECODE_H. Vertical portraits decode
+    fitted cleanly to the letter-window height (~78% of DECODE_H) so the full head, eyes,
+    face, and upper body sit squarely inside the bold stencil letters instead of cropping
+    into just a nose/lips close-up.
+    """
+    src_ar = src_w / float(max(1, src_h))
+    if src_ar >= 1.08:
+        return (DECODE_W, DECODE_H)
+    if src_ar < 0.85:
+        fit_h = int(round(DECODE_H * 0.80))
+        fit_w = min(DECODE_W, max(440, int(round(fit_h * src_ar))))
+        fit_h = fit_h - (fit_h % 2)
+        fit_w = fit_w - (fit_w % 2)
+        return (fit_w, fit_h)
+    fit_w = min(DECODE_W, max(640, int(round((DECODE_H / 0.84) * src_ar))))
+    fit_w = fit_w - (fit_w % 2)
+    return (fit_w, DECODE_H)
+
+
+def expand_portrait_canvas(frame_rgb: np.ndarray, target_w: int = DECODE_W, target_h: int = DECODE_H) -> np.ndarray:
+    """Pad narrow/vertical frames smoothly to (target_h, target_w) with feathered mirrored studio edges."""
+    h, w, _ = frame_rgb.shape
+    if w >= target_w and h >= target_h:
+        return frame_rgb[:target_h, :target_w, :]
+
+    # First pad vertically if h < target_h (keeps subject head/eyes centered cleanly inside letter strokes)
+    if h < target_h:
+        pad_v = target_h - h
+        # Slightly smaller top pad (42%) so head sits comfortably in the upper-mid third of the letters
+        pad_t = int(round(pad_v * 0.42))
+        pad_b = pad_v - pad_t
+        top_src = frame_rgb[:min(h, max(12, pad_t)), :, :][::-1, :, :]
+        bot_src = frame_rgb[max(0, h - max(12, pad_b)):, :, :][::-1, :, :]
+        if top_src.shape[0] < pad_t:
+            top_src = np.asarray(
+                Image.fromarray(top_src, mode="RGB").resize((w, pad_t), Image.Resampling.BILINEAR),
+                dtype=np.uint8,
+            )
+        else:
+            top_src = top_src[-pad_t:, :, :]
+        if bot_src.shape[0] < pad_b:
+            bot_src = np.asarray(
+                Image.fromarray(bot_src, mode="RGB").resize((w, pad_b), Image.Resampling.BILINEAR),
+                dtype=np.uint8,
+            )
+        else:
+            bot_src = bot_src[:pad_b, :, :]
+        v_full = np.concatenate([top_src, frame_rgb, bot_src], axis=0)
+        v_blur = np.asarray(
+            Image.fromarray(v_full, mode="RGB").filter(ImageFilter.GaussianBlur(radius=12)),
+            dtype=np.float32,
+        ) * 0.90
+        v_feath = min(28, h // 8)
+        va = np.zeros((target_h, 1, 1), dtype=np.float32)
+        va[pad_t:pad_t + h, :, :] = 1.0
+        if v_feath > 1:
+            vramp = 0.5 - 0.5 * np.cos(np.linspace(0.0, math.pi, v_feath, dtype=np.float32))
+            va[pad_t:pad_t + v_feath, 0, 0] = vramp
+            va[pad_t + h - v_feath:pad_t + h, 0, 0] = vramp[::-1]
+        frame_rgb = np.clip(v_full.astype(np.float32) * va + v_blur * (1.0 - va), 0, 255).astype(np.uint8)
+        h = target_h
+
+    if w >= target_w:
+        return frame_rgb[:target_h, :target_w, :]
+
+    pad_total = target_w - w
+    pad_l = pad_total // 2
+    pad_r = pad_total - pad_l
+
+    left_src = frame_rgb[:, :min(w, max(16, pad_l)), :][:, ::-1, :]
+    right_src = frame_rgb[:, max(0, w - max(16, pad_r)):, :][:, ::-1, :]
+    if left_src.shape[1] < pad_l:
+        left_src = np.asarray(
+            Image.fromarray(left_src, mode="RGB").resize((pad_l, h), Image.Resampling.BILINEAR),
+            dtype=np.uint8,
+        )
+    else:
+        left_src = left_src[:, -pad_l:, :]
+    if right_src.shape[1] < pad_r:
+        right_src = np.asarray(
+            Image.fromarray(right_src, mode="RGB").resize((pad_r, h), Image.Resampling.BILINEAR),
+            dtype=np.uint8,
+        )
+    else:
+        right_src = right_src[:, :pad_r, :]
+
+    bg = np.concatenate([left_src, frame_rgb, right_src], axis=1)
+    bg_blur = np.asarray(
+        Image.fromarray(bg, mode="RGB").filter(ImageFilter.GaussianBlur(radius=14)),
+        dtype=np.float32,
+    ) * 0.88
+
+    feather = min(44, w // 6)
+    alpha = np.zeros((1, target_w, 1), dtype=np.float32)
+    alpha[:, pad_l:pad_l + w, :] = 1.0
+    if feather > 1:
+        ramp = 0.5 - 0.5 * np.cos(np.linspace(0.0, math.pi, feather, dtype=np.float32))
+        alpha[:, pad_l:pad_l + feather, 0] = ramp
+        alpha[:, pad_l + w - feather:pad_l + w, 0] = ramp[::-1]
+
+    out = bg.astype(np.float32) * alpha + bg_blur * (1.0 - alpha)
+    return np.clip(out, 0, 255).astype(np.uint8)
+
+
 def open_video_decoder(
     ffmpeg_bin: str,
     src_path: Path,
     focus: tuple[float, float],
     num_frames: int,
+    dec_w: int,
+    dec_h: int,
 ) -> subprocess.Popen[bytes]:
     fx = float(np.clip(focus[0], 0.0, 1.0))
     fy = float(np.clip(focus[1], 0.0, 1.0))
     vf = (
         f"fps={FPS},"
-        f"scale={DECODE_W}:{DECODE_H}:force_original_aspect_ratio=increase,"
-        f"crop={DECODE_W}:{DECODE_H}:(iw-{DECODE_W})*{fx:.4f}:(ih-{DECODE_H})*{fy:.4f}"
+        f"scale={dec_w}:{dec_h}:force_original_aspect_ratio=increase,"
+        f"crop={dec_w}:{dec_h}:(iw-{dec_w})*{fx:.4f}:(ih-{dec_h})*{fy:.4f}"
     )
     cmd = [
         ffmpeg_bin,
@@ -408,15 +544,16 @@ def open_video_decoder(
 def prepare_photo_oversized(src_path: Path, focus: tuple[float, float]) -> np.ndarray:
     im = ImageOps.exif_transpose(Image.open(src_path)).convert("RGB")
     sw, sh = im.size
-    scale = max(DECODE_W / max(1, sw), DECODE_H / max(1, sh))
-    cw = DECODE_W / scale
-    ch = DECODE_H / scale
+    dec_w, dec_h = compute_smart_decode_dims(sw, sh)
+    scale = max(dec_w / max(1, sw), dec_h / max(1, sh))
+    cw = dec_w / scale
+    ch = dec_h / scale
     fx = float(np.clip(focus[0], 0.0, 1.0))
     fy = float(np.clip(focus[1], 0.0, 1.0))
     x0 = max(0.0, min(sw - cw, fx * sw - cw * 0.5))
     y0 = max(0.0, min(sh - ch, fy * sh - ch * 0.5))
-    cropped = im.crop((x0, y0, x0 + cw, y0 + ch)).resize((DECODE_W, DECODE_H), Image.Resampling.LANCZOS)
-    return np.asarray(cropped, dtype=np.uint8)
+    cropped = im.crop((x0, y0, x0 + cw, y0 + ch)).resize((dec_w, dec_h), Image.Resampling.LANCZOS)
+    return expand_portrait_canvas(np.asarray(cropped, dtype=np.uint8), DECODE_W, DECODE_H)
 
 
 def build_contact_sheet(frames: list[tuple[int, np.ndarray]], out_path: Path, font_path: Path) -> None:
@@ -489,8 +626,8 @@ def run_render(cfg: dict[str, Any], out_dir: Path) -> dict[str, Any]:
     if not end_text:
         end_text = DEFAULT_END_TEXT
 
-    focus_cfg = cfg.get("focus", [0.50, 0.34])
-    focus = (float(focus_cfg[0]), float(focus_cfg[1])) if isinstance(focus_cfg, list) and len(focus_cfg) >= 2 else (0.50, 0.34)
+    focus_cfg = cfg.get("focus", [0.50, 0.36])
+    focus = (float(focus_cfg[0]), float(focus_cfg[1])) if isinstance(focus_cfg, list) and len(focus_cfg) >= 2 else (0.50, 0.36)
 
     paper_center = parse_hex_rgb(cfg.get("paper_color", "#e0b71c"), (224, 183, 28))
     paper_edge = parse_hex_rgb(cfg.get("paper_edge_color", "#c8a61b"), (200, 166, 27))
@@ -593,8 +730,11 @@ def run_render(cfg: dict[str, Any], out_dir: Path) -> dict[str, Any]:
 
     dec_proc: subprocess.Popen[bytes] | None = None
     photo_big: np.ndarray | None = None
+    dec_w, dec_h = DECODE_W, DECODE_H
     if input_kind == "video":
-        dec_proc = open_video_decoder(ffmpeg_bin, src_path, focus, END_BEAT_START)
+        src_w, src_h = probe_video_dimensions(ffprobe_bin, src_path)
+        dec_w, dec_h = compute_smart_decode_dims(src_w, src_h)
+        dec_proc = open_video_decoder(ffmpeg_bin, src_path, focus, END_BEAT_START, dec_w, dec_h)
     else:
         photo_big = prepare_photo_oversized(src_path, focus)
 
@@ -603,7 +743,7 @@ def run_render(cfg: dict[str, Any], out_dir: Path) -> dict[str, Any]:
 
     qa_indices = {5, 44, 92, 146, 192, 235}
     qa_frames: list[tuple[int, np.ndarray]] = []
-    frame_bytes = DECODE_W * DECODE_H * 3
+    frame_bytes = dec_w * dec_h * 3
     last_valid_big: np.ndarray | None = None
 
     try:
@@ -614,7 +754,8 @@ def run_render(cfg: dict[str, Any], out_dir: Path) -> dict[str, Any]:
                 if input_kind == "video" and dec_proc is not None and dec_proc.stdout is not None:
                     raw = dec_proc.stdout.read(frame_bytes)
                     if len(raw) == frame_bytes:
-                        big_rgb = np.frombuffer(raw, dtype=np.uint8).reshape((DECODE_H, DECODE_W, 3))
+                        dec_rgb = np.frombuffer(raw, dtype=np.uint8).reshape((dec_h, dec_w, 3))
+                        big_rgb = expand_portrait_canvas(dec_rgb, DECODE_W, DECODE_H) if (dec_w < DECODE_W or dec_h < DECODE_H) else dec_rgb
                         last_valid_big = big_rgb
                     elif last_valid_big is not None:
                         big_rgb = last_valid_big
@@ -624,17 +765,19 @@ def run_render(cfg: dict[str, Any], out_dir: Path) -> dict[str, Any]:
                     assert photo_big is not None
                     big_rgb = photo_big
 
-                # Crisp framing shifts at f35 and f176 + gentle Ken Burns motion for still photos
+                # Clean recognizable framing with crisp camera-cut shifts at beat milestones (f35, f90, f176)
                 kb_t = f / float(max(1, END_BEAT_START - 1))
-                kb_zoom = 0.06 * kb_t if input_kind == "photo" else 0.0
-                kb_pan = 0.025 * math.sin(kb_t * math.pi * 1.4) if input_kind == "photo" else 0.0
+                kb_zoom = 0.05 * kb_t if input_kind == "photo" else 0.0
+                kb_pan = 0.020 * math.sin(kb_t * math.pi * 1.4) if input_kind == "photo" else 0.0
 
                 if f < 35:
-                    zoom, sx, sy = 1.12 + kb_zoom, 0.00 + kb_pan, -0.02
+                    zoom, sx, sy = 1.00 + kb_zoom, 0.00 + kb_pan, 0.00
+                elif f < 90:
+                    zoom, sx, sy = 1.08 + kb_zoom, -0.028 + kb_pan, -0.015
                 elif f < 176:
-                    zoom, sx, sy = 1.02 + kb_zoom, -0.015 + kb_pan, 0.01
+                    zoom, sx, sy = 1.03 + kb_zoom, 0.026 + kb_pan, 0.010
                 else:
-                    zoom, sx, sy = 1.18 + kb_zoom, 0.018 + kb_pan, -0.03
+                    zoom, sx, sy = 1.14 + kb_zoom, -0.018 + kb_pan, -0.020
 
                 framed_rgb = crop_oversized_frame(big_rgb, zoom, sx, sy)
                 bw_f = stylize_bw_halftone(framed_rgb, halftone_pat, ink_tex, ink_rgb, contrast=contrast, halftone_strength=halftone_strength)
